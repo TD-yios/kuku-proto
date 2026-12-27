@@ -1875,11 +1875,49 @@ pub struct MeshNodeSummary {
     pub ext: KrpExtBag,
 }
 
+/// S12: Optional 32-bit FNV-1a hash of the primary physical LAN default gateway IP/MAC stored
+/// inside `MeshDeviceRegistration.ext` / `MeshNodeSummary.ext` (`#[serde(flatten)]`) so two
+/// devices sharing common RFC1918 `192.168.{0,1}.0/24` behind different routers without `wan_v4`
+/// never falsely classify as `SameLan` while keeping 100% wire & IPC ABI compatibility.
+pub const EXT_KEY_PRIMARY_LAN_GW_HASH32: &str = "primary_lan_gw_hash32";
+
+impl MeshDeviceRegistration {
+    pub fn primary_lan_gw_hash32(&self) -> Option<u32> {
+        self.ext
+            .get(EXT_KEY_PRIMARY_LAN_GW_HASH32)
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&h| h != 0)
+    }
+
+    pub fn set_primary_lan_gw_hash32(&mut self, hash: Option<u32>) {
+        match hash.filter(|&h| h != 0) {
+            Some(h) => {
+                let _ = self.ext.insert_checked(
+                    EXT_KEY_PRIMARY_LAN_GW_HASH32,
+                    serde_json::Value::from(h),
+                );
+            }
+            None => {
+                self.ext.remove(EXT_KEY_PRIMARY_LAN_GW_HASH32);
+            }
+        }
+    }
+}
+
 impl MeshNodeSummary {
     /// Returns `true` only when the controlled host has explicitly configured and enabled WoL
     /// with at least one normalized hardware MAC address.
     pub fn is_wol_ready(&self) -> bool {
         self.wol_enabled && !self.wol_macs.is_empty()
+    }
+
+    pub fn primary_lan_gw_hash32(&self) -> Option<u32> {
+        self.ext
+            .get(EXT_KEY_PRIMARY_LAN_GW_HASH32)
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&h| h != 0)
     }
 }
 
