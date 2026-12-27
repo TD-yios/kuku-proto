@@ -11,6 +11,7 @@ pub mod crash;
 pub mod diag;
 pub mod ext;
 pub mod key_chord;
+pub mod p2p;
 pub mod policy;
 pub mod session_pop;
 pub mod url;
@@ -94,6 +95,17 @@ pub use key_chord::{
     HID_MOD_LALT, HID_MOD_LCTRL, HID_MOD_LMETA, HID_MOD_LSHIFT, HID_MOD_RALT, HID_MOD_RCTRL,
     HID_MOD_RMETA, HID_MOD_RSHIFT, ParsedKeyAction, parse_base_hid_key, parse_key_chord,
     parse_modifier_bit,
+};
+pub use p2p::{
+    EXT_ID_PATH_CHALLENGE_V1, EXT_ID_PATH_COMMIT_V1, EXT_ID_PATH_RESPONSE_V1,
+    EXT_ID_UDP_STATE_SYNC_V1, EXT_KEY_P2P_ICE_V2, EXT_SCHEMA_P2P_ICE_V2,
+    EXT_SCHEMA_P2P_TRICKLE_V1, EXT_SCHEMA_P2P_UDP_SYNC_V1, KRP_HELLO_FLAG_COORDINATED_UDP_SYNC,
+    KRP_HELLO_FLAG_DIRECT_MULTI_LANE, KRP_HELLO_FLAG_INBAND_PATH_MIGRATION,
+    MAX_P2P_ICE_ENVELOPE_V2_BYTES, MAX_P2P_ICE_V2_CANDIDATES, P2pCandidateMetaV2,
+    P2pCandidateOriginWire, P2pCandidateProtocolWire, P2pIceEnvelopeV2, P2pNatSummaryV2,
+    P2pRouteClassWire, PATH_CHALLENGE_FULL_MTU_WIRE_LEN, PathChallengeFrame, PathCommitFrame,
+    PathResponseFrame, TrickleCandidateMsgV1, UdpStateSyncFrame, compute_path_migration_mac,
+    ip_in_same_cidr, verify_path_migration_mac_ct,
 };
 pub use policy::{
     DynamicNetworkProfile, EntitlementPolicy, KUKU_APP_BASE_SEMVER, KUKU_APP_DISPLAY_VERSION,
@@ -1939,6 +1951,10 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// File or directory reference carried in an OS clipboard bundle (`docs/08`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardFileItem {
@@ -2148,6 +2164,10 @@ pub enum KrpRpcMessage {
         /// Candidate LAN and overlay `ip:port` endpoints advertised by this host for multi-endpoint bookmark learning.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         candidate_addrs: Vec<String>,
+        /// Host-advertised session capability bitflags (`KRP_HELLO_FLAG_DIRECT_MULTI_LANE`,
+        /// `KRP_HELLO_FLAG_INBAND_PATH_MIGRATION`, `KRP_HELLO_FLAG_COORDINATED_UDP_SYNC`).
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        welcome_flags: u32,
     },
     /// Emitted when `Hello.interactive_auth == true` and the host requires non-same-account verification:
     /// allows simultaneous manual `[同意]` on the host's top-right guard indicator AND PIN/password entry on the controller.
