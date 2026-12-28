@@ -1,0 +1,208 @@
+//! Regression tests for `kuku-proto` covering Signaling Server feedback & crash telemetry:
+//! - `BUG-D10-01`: Chinese / Emoji / multi-byte UTF-8 diagnostic & crash scrubbing across arbitrary
+//!   truncation lengths `0..=512` (zero UTF-8 char-boundary panic).
+//! - `BUG-D04-01` / `BUG-D04-02` / `BUG-D04-03`: System shortcut chords (`Win+R`, `Alt+Tab`,
+//!   `Alt+Space`, `F7`, `Cmd+Arrow`) parse consistently with valid HID usages.
+//! - `BUG-D09-02`: `OP_INPUT_GAMEPAD` wire encode/decode roundtrip contract.
+//! - `BUG-CR-05` / `BUG-CR-06` / `BUG-CR-17` / `BUG-CR-19` / `BUG-CR-20`: GPU encoder DLL crash
+//!   fingerprinting (`nvEncodeAPI64.dll`, `amdh264enc64.dll`, `IntelControlLib.dll`), `SIGSEGV`
+//!   breadcrumb preservation, and clean-exit vs abnormal-exit guardrails.
+
+use kuku_proto::crash::{
+    AnonymousCrashReportRequest, compute_crash_fingerprint, load_pending_crash_report,
+    scrub_crash_text,
+};
+use kuku_proto::diag::{scrub_diagnostic_local_text, scrub_diagnostic_upload_text};
+use kuku_proto::key_chord::{
+    HID_MOD_LALT, HID_MOD_LMETA, ParsedKeyAction, parse_key_chord,
+};
+use kuku_proto::wire::{KrpInputPacket, OP_INPUT_GAMEPAD};
+
+#[test]
+fn bug_d10_01_utf8_chinese_and_emoji_scrubbing_never_panics_at_any_length() {
+    let corpus = [
+        "麒麟ARM统信UOS桌面连接192.168.10.22:17582失败🔥🚀🎯权限未开启（/home/麒麟用户/测试）",
+        "主控端切换分辨率3840×2160→1920×1080版本0.1.9.051 Bearer secret_中文_token_123456",
+        "中文前缀2408:8220:4a11:12::88中文后缀😀😃😄😁😆😅😂🤣",
+        "纯中文日志没有任何ASCII字符：正在建立加密远控通道，等待首帧关键帧返回……",
+    ];
+
+    for sample in corpus {
+        let chars: Vec<char> = sample.chars().collect();
+        for len in 0..=chars.len().min(512) {
+            let prefix: String = chars[..len].iter().collect();
+            let local = scrub_diagnostic_local_text(&prefix);
+            let upload = scrub_diagnostic_upload_text(&prefix);
+            let crash = scrub_crash_text(&prefix);
+            // All outputs must be valid UTF-8 strings and preserve length sanity.
+            assert!(local.is_char_boundary(local.len()));
+            assert!(upload.is_char_boundary(upload.len()));
+            assert!(crash.is_char_boundary(crash.len()));
+        }
+    }
+
+    // Verify PII scrubbing still works when surrounded by Chinese characters with no ASCII spaces.
+    let scrubbed = scrub_diagnostic_upload_text("连接地址192.168.88.99:17582超时，用户/home/zhangsan/doc");
+    assert!(!scrubbed.contains("192.168.88.99"), "IPv4 must be masked: {scrubbed}");
+    assert!(!scrubbed.contains("zhangsan"), "username must be masked: {scrubbed}");
+    assert!(scrubbed.contains("连接地址"), "Chinese context preserved: {scrubbed}");
+}
+
+#[test]
+fn bug_d04_01_02_03_system_shortcuts_and_macos_cmd_arrows_parse_to_exact_hid() {
+    // Windows system shortcuts that historically leaked: Win+R, Alt+Tab, Alt+Space, F7
+    let win_r = parse_key_chord("win+r", &[]).expect("win+r");
+    assert_eq!(
+        win_r,
+        ParsedKeyAction::HidChord {
+            modifiers: HID_MOD_LMETA,
+            usb_hid_usage: 0x15, // 'r'
+            canonical: "meta+r".into(),
+        }
+    );
+
+    let alt_tab = parse_key_chord("alt+tab", &[]).expect("alt+tab");
+    assert_eq!(
+        alt_tab,
+        ParsedKeyAction::HidChord {
+            modifiers: HID_MOD_LALT,
+            usb_hid_usage: 0x2B, // Tab
+            canonical: "alt+tab".into(),
+        }
+    );
+
+    let alt_space = parse_key_chord("alt+space", &[]).expect("alt+space");
+    assert_eq!(
+        alt_space,
+        ParsedKeyAction::HidChord {
+            modifiers: HID_MOD_LALT,
+            usb_hid_usage: 0x2C, // Space
+            canonical: "alt+space".into(),
+        }
+    );
+
+    let f7 = parse_key_chord("f7", &[]).expect("f7");
+    assert_eq!(
+        f7,
+        ParsedKeyAction::HidChord {
+            modifiers: 0,
+            usb_hid_usage: 0x40, // F7
+            canonical: "f7".into(),
+        }
+    );
+
+    // BUG-D04-03: macOS Command+Arrow shortcuts must map cleanly to Meta + HID Arrow usages.
+    for (chord, expected_usage) in [
+        ("cmd+left", 0x50u16),
+        ("cmd+right", 0x4Fu16),
+        ("cmd+up", 0x52u16),
+        ("cmd+down", 0x51u16),
+    ] {
+        let parsed = parse_key_chord(chord, &[]).unwrap_or_else(|e| panic!("{chord}: {e}"));
+        match parsed {
+            ParsedKeyAction::HidChord {
+                modifiers,
+                usb_hid_usage,
+                ..
+            } => {
+                assert_eq!(modifiers, HID_MOD_LMETA, "{chord} must carry LMETA modifier");
+                assert_eq!(usb_hid_usage, expected_usage, "{chord} HID usage mismatch");
+            }
+            other => panic!("expected HidChord for {chord}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn bug_d09_02_gamepad_wire_packet_roundtrips_all_axes_and_triggers() {
+    let pkt = KrpInputPacket::Gamepad {
+        buttons: 0xA55A_1234,
+        lx: -32768,
+        ly: 32767,
+        rx: -1234,
+        ry: 5678,
+        lt: 65535,
+        rt: 1024,
+    };
+    let encoded = pkt.encode();
+    assert_eq!(encoded[0], OP_INPUT_GAMEPAD);
+    let decoded = KrpInputPacket::decode(&encoded).expect("decode gamepad packet");
+    assert_eq!(decoded, pkt);
+}
+
+#[test]
+fn bug_cr_05_06_17_19_20_gpu_driver_seh_and_sigsegv_fingerprints_and_clean_exit_guard() {
+    // Distinct GPU encoder driver SEH crashes must produce stable, distinct fingerprints.
+    let fp_nvenc = compute_crash_fingerprint(
+        "kuku-remote",
+        "native_seh",
+        Some("0xC0000005"),
+        Some("nvEncodeAPI64.dll+0x2C8FA"),
+        "access violation in nvenc",
+    );
+    let fp_amf = compute_crash_fingerprint(
+        "kuku-remote",
+        "native_seh",
+        Some("0xC0000005"),
+        Some("amdh264enc64.dll+0xCCAA4"),
+        "access violation in amf",
+    );
+    let fp_intel = compute_crash_fingerprint(
+        "kuku-remote",
+        "native_seh",
+        Some("0xC0000005"),
+        Some("IntelControlLib.dll+0x65E6"),
+        "access violation in intel igpu",
+    );
+    let fp_sigsegv = compute_crash_fingerprint(
+        "kuku-remote",
+        "native_signal",
+        Some("SIGSEGV"),
+        Some("macos_capture.m:stream_stop"),
+        "segmentation fault on disconnect",
+    );
+
+    assert_ne!(fp_nvenc, fp_amf);
+    assert_ne!(fp_nvenc, fp_intel);
+    assert_ne!(fp_amf, fp_intel);
+    assert_ne!(fp_nvenc, fp_sigsegv);
+
+    // Sanitizing a SIGSEGV crash report preserves breadcrumbs & scrubs PII when consented.
+    let req = AnonymousCrashReportRequest {
+        product: "kuku-remote".into(),
+        app_version: "0.1.9.051".into(),
+        crash_kind: "native_signal".into(),
+        signal_or_code: Some("SIGSEGV".into()),
+        error_summary: "SIGSEGV at /Users/alice/app during disconnect from 192.168.1.9".into(),
+        location: Some("h264_vt.rs:1024".into()),
+        backtrace: Some("frame0: /Users/alice/bin".into()),
+        uptime_secs: 42,
+        occurred_at_ms: 1_766_880_000_000,
+        consented_fields: vec!["breadcrumbs".into()],
+        environment: None,
+        breadcrumbs: vec![
+            "boot_phase:ready".into(),
+            "session_disconnect peer 192.168.1.9".into(),
+        ],
+        user_note: None,
+    }
+    .into_sanitized();
+
+    assert!(!req.error_summary.contains("alice"));
+    assert!(!req.error_summary.contains("192.168.1.9"));
+    assert_eq!(req.breadcrumbs.len(), 2);
+    assert!(!req.breadcrumbs[1].contains("192.168.1.9"));
+
+    // Clean exit marker: empty crash_guard directory yields None (no false abnormal_exit).
+    let tmp = std::env::temp_dir().join(format!(
+        "kuku-proto-clean-exit-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("crash_guard")).unwrap();
+    assert!(
+        load_pending_crash_report(None, &tmp).is_none(),
+        "clean crash_guard directory must never fabricate an abnormal_exit report"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
